@@ -1,0 +1,45 @@
+name: Codex sandbox preflight on Ubuntu 22.04
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify Linux sandbox without model calls
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/codex-preflight.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -m 700 "$scratch/home" "$scratch/config" "$scratch/work" "$scratch/tmp"
+          node --version
+          npm install --prefix "$scratch/cli" --registry=https://registry.npmjs.org --no-audit --no-fund --ignore-scripts @openai/codex@0.177.4
+          cd "$scratch/work"
+          env -i HOME="$scratch/home" CODEX_HOME="$scratch/config" TMPDIR="$scratch/tmp" PATH="$PATH" LANG=C.UTF-8 python3 - "$scratch/cli/node_modules/.bin/codex" <<'PY'
+          import os, re, socket, subprocess, sys
+
+          codex = sys.argv[1]
+          result = subprocess.run([codex, "--version"], text=True, capture_output=True, timeout=15)
+          print(result.stdout.strip(), flush=True)
+          if result.returncode or not re.search(r"\b0\.177\.4\b", result.stdout):
+              sys.exit("BLOCKED: expected Codex CLI 0.177.4")
+          for kind in (socket.SOCK_RAW, socket.SOCK_DGRAM):
+              try:
+                  with socket.socket(socket.AF_NETLINK, kind, socket.NETLINK_ROUTE):
+                      print(f"NETLINK_ROUTE {kind.name}: socket created", flush=True)
+              except OSError as err:
+                  print(f"NETLINK_ROUTE {kind.name}: errno={err.errno} {err.strerror}", flush=True)
+          result = subprocess.run([codex, "sandbox", "linux", "/usr/bin/printf", "%s\\n", "CODEX_SANDBOX_OK"], text=True, capture_output=True, timeout=25)
+          scratch = os.path.dirname(os.environ["CODEX_HOME"])
+          print(result.stdout.replace(scratch, "<scratch>"), end="", flush=True)
+          print(result.stderr.replace(scratch, "<scratch>"), end="", file=sys.stderr, flush=True)
+          print(f"sandbox_exit={result.returncode}", flush=True)
+          if result.returncode or "CODEX_SANDBOX_OK" not in result.stdout.splitlines():
+              sys.exit("BLOCKED: sandbox did not execute the probe successfully")
+          print("PASS: sandbox initialized; no inference or Guard/Mock request was attempted")
+          PY
